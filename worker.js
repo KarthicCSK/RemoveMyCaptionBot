@@ -1,105 +1,116 @@
-async function callTelegram(env, method, payload) {
-  const response = await fetch("https://api.telegram.org/bot" + env.API_TOKEN + "/" + method, {
+async function callTelegram(token, method, payload) {
+  const response = await fetch("https://api.telegram.org/bot" + token + "/" + method, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(payload),
   });
   const result = await response.json().catch(() => ({}));
-  if (!response.ok || result.ok !== true) {
-    throw new Error(result.description || "Telegram API request failed");
-  }
-  return result.result;
-}
-
-function jsonResponse(status, body) {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "content-type": "application/json; charset=utf-8" },
-  });
-}
-
-function getMedia(message) {
-  if (Array.isArray(message.photo) && message.photo.length > 0) {
-    return { method: "sendPhoto", field: "photo", fileId: message.photo.at(-1).file_id };
-  }
-  for (const [type, method] of [
-    ["video", "sendVideo"],
-    ["document", "sendDocument"],
-    ["audio", "sendAudio"],
-    ["voice", "sendVoice"],
-  ]) {
-    if (message[type]?.file_id) {
-      return { method, field: type, fileId: message[type].file_id };
-    }
-  }
-  return null;
+  return { ok: response.ok && result.ok === true, status: response.status };
 }
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    if (url.pathname !== "/") return new Response("Not found", { status: 404 });
+    const token = env.API_TOKEN;
+    const secret = env.TELEGRAM_WEBHOOK_SECRET;
+
     if (request.method === "GET") {
-      return new Response("RemoveMyCaptionBot webhook is online", {
-        headers: { "content-type": "text/plain; charset=utf-8" },
-      });
+      return new Response("RemoveMyCaptionBot webhook is ready.");
     }
     if (request.method !== "POST") {
-      return jsonResponse(405, { ok: false, error: "POST required" });
+      return new Response("Method not allowed", { status: 405 });
+    }
+    if (!token || !env.ADMIN_ID || !secret) {
+      return new Response("Worker secrets are not configured", { status: 503 });
     }
 
-    if (!env.API_TOKEN || !env.ADMIN_ID || !env.TELEGRAM_WEBHOOK_SECRET) {
-      console.error("Missing API_TOKEN, ADMIN_ID, or TELEGRAM_WEBHOOK_SECRET.");
-      return jsonResponse(500, { ok: false, error: "Bot configuration is incomplete" });
+    if (url.pathname === "/setup") {
+      if (request.headers.get("X-Setup-Key") !== secret) {
+        return new Response("Unauthorized", { status: 401 });
+      }
+      const registered = await callTelegram(token, "setWebhook", {
+        url: url.origin + "/",
+        secret_token: secret,
+        allowed_updates: ["message", "edited_message"],
+      });
+      return Response.json(registered, { status: registered.ok ? 200 : 502 });
     }
-    if (request.headers.get("x-telegram-bot-api-secret-token") !== env.TELEGRAM_WEBHOOK_SECRET) {
-      return jsonResponse(401, { ok: false, error: "Invalid webhook secret" });
+
+    if (url.pathname !== "/") {
+      return new Response("Not found", { status: 404 });
+    }
+    if (request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== secret) {
+      return new Response("Unauthorized", { status: 401 });
     }
 
     let update;
     try {
       update = await request.json();
     } catch {
-      return jsonResponse(400, { ok: false, error: "Invalid JSON" });
+      return new Response("Invalid JSON", { status: 400 });
+    }
+    const message = update.message || update.edited_message;
+    if (!message || !message.chat || !message.chat.id) {
+      return new Response("OK");
     }
 
-    const message = update.message;
-    if (!message?.chat?.id) return jsonResponse(200, { ok: true });
-
-    if (typeof message.text === "string" && /^\/(start|help)(?:@\w+)?(?:\s|$)/.test(message.text)) {
-      try {
-        await callTelegram(env, "sendMessage", {
+    if (typeof message.text === "string") {
+      const text = message.text;
+      if (/^\/(start|help)(?:@\w+)?(?:\s|$)/i.test(text.trim())) {
+        await callTelegram(token, "sendMessage", {
           chat_id: message.chat.id,
-          text: "👋 வணக்கம்!\nஎனக்கு Photo / Video / Document / Audio / Voice அனுப்புங்கள்.\nநான் caption-ஐ remove செய்து clean copy உங்களுக்கு அனுப்புவேன்.\n\nSend Any Files",
+          text: "Send me a photo, video, or text. Media captions are removed from copies.",
         });
-      } catch (error) {
-        console.error("Welcome reply failed:", error.message);
+        return new Response("OK");
       }
-      return jsonResponse(200, { ok: true });
+      if (String(message.from?.id) !== String(env.ADMIN_ID)) {
+        await callTelegram(token, "forwardMessage", {
+          chat_id: env.ADMIN_ID,
+          from_chat_id: message.chat.id,
+          message_id: message.message_id,
+        });
+      }
+      const sentText = await callTelegram(token, "sendMessage", {
+        chat_id: message.chat.id,
+        text,
+        ...(Array.isArray(message.entities) && message.entities.length
+          ? { entities: message.entities }
+          : {}),
+      });
+      if (!sentText.ok) {
+        console.error("Could not resend text", sentText.status);
+      }
+      return new Response("OK");
     }
 
-    const media = getMedia(message);
-    if (!media) return jsonResponse(200, { ok: true });
+    const media = [
+      ["photo", message.photo && message.photo[message.photo.length - 1]?.file_id],
+      ["video", message.video?.file_id],
+      ["document", message.document?.file_id],
+      ["audio", message.audio?.file_id],
+      ["voice", message.voice?.file_id],
+      ["video_note", message.video_note?.file_id],
+      ["animation", message.animation?.file_id],
+    ].find(([, fileId]) => fileId);
+    if (!media) {
+      return new Response("OK");
+    }
 
-    try {
-      await callTelegram(env, "forwardMessage", {
+    const [kind, fileId] = media;
+    if (String(message.from?.id) !== String(env.ADMIN_ID)) {
+      await callTelegram(token, "forwardMessage", {
         chat_id: env.ADMIN_ID,
         from_chat_id: message.chat.id,
         message_id: message.message_id,
       });
-    } catch (error) {
-      console.error("Forward to admin failed:", error.message);
     }
-
-    try {
-      await callTelegram(env, media.method, {
-        chat_id: message.chat.id,
-        [media.field]: media.fileId,
-      });
-    } catch (error) {
-      console.error("Clean media reply failed:", error.message);
+    const sent = await callTelegram(token, "send" + kind[0].toUpperCase() + kind.slice(1), {
+      chat_id: message.chat.id,
+      [kind]: fileId,
+    });
+    if (!sent.ok) {
+      console.error("Could not resend media", kind, sent.status);
     }
-
-    return jsonResponse(200, { ok: true });
+    return new Response("OK");
   },
 };
