@@ -67,6 +67,37 @@ function userIdLabel(userId) {
   return `User ID: ${userId}`;
 }
 
+async function sendAdminUserId(token, target, senderId) {
+  if (!senderId) return;
+  const result = await callTelegram(token, "sendMessage", {
+    chat_id: target,
+    text: userIdLabel(senderId),
+  });
+  if (!result.ok) {
+    console.error("Could not send sender ID", target, result.status);
+  }
+}
+
+async function forwardOneToAdmin(token, target, sourceChatId, messageId, senderId) {
+  const result = await callTelegram(token, "forwardMessage", {
+    chat_id: target,
+    from_chat_id: sourceChatId,
+    message_id: messageId,
+  });
+  if (result.ok) await sendAdminUserId(token, target, senderId);
+  return result;
+}
+
+async function forwardAlbumToAdmin(token, target, sourceChatId, items, senderId) {
+  const result = await callTelegram(token, "forwardMessages", {
+    chat_id: target,
+    from_chat_id: sourceChatId,
+    message_ids: items.map((item) => item.messageId),
+  });
+  if (result.ok) await sendAdminUserId(token, target, senderId);
+  return result;
+}
+
 function getCaptionPayload(media, preserveCaption, senderId) {
   const captionParts = [];
   if (preserveCaption && media.caption) captionParts.push(media.caption);
@@ -212,15 +243,26 @@ export class BotState extends DurableObject {
     for (const target of targets) {
       const isAdmin = target === String(this.env.ADMIN_ID);
       const isGroup = groupChatId != null && target === String(groupChatId);
-      const result = await sendOne(
-        this.env.API_TOKEN,
-        target,
-        media,
-        {
-          preserveCaption: isAdmin || isGroup,
-          senderId: isAdmin ? senderId : null,
-        },
-      );
+      let result;
+      if (isAdmin) {
+        result = await forwardOneToAdmin(
+          this.env.API_TOKEN,
+          target,
+          message.chat.id,
+          message.message_id,
+          senderId,
+        );
+        if (!result.ok) {
+          result = await sendOne(this.env.API_TOKEN, target, media, {
+            preserveCaption: true,
+            senderId,
+          });
+        }
+      } else {
+        result = await sendOne(this.env.API_TOKEN, target, media, {
+          preserveCaption: isGroup,
+        });
+      }
       if (!result.ok) {
         console.error("Could not resend media", media.kind, target, result.status);
       }
@@ -232,7 +274,7 @@ export class BotState extends DurableObject {
       await callTelegram(this.env.API_TOKEN, "sendMessage", {
         chat_id: message.chat.id,
         text:
-          "Send me text or media. Media captions are removed only from the copy sent back to you; the admin and configured group keep the original caption. Admin copies include your Telegram user ID.\n\n" +
+          "Send me text or media. Media captions are removed only from the copy sent back to you. The admin gets files forwarded with their original source and your Telegram user ID; the configured group keeps the original caption.\n\n" +
           "To set the destination group, the admin should send /setgroup@RemoveMyCaptionBot in that group.",
       });
       return;
@@ -371,15 +413,26 @@ export class BotState extends DurableObject {
           if (album.sentTargets.includes(target)) continue;
           const isAdmin = target === String(this.env.ADMIN_ID);
           const isGroup = groupChatId != null && target === String(groupChatId);
-          const result = await sendAlbumToTarget(
-            this.env.API_TOKEN,
-            target,
-            items,
-            {
-              preserveCaption: isAdmin || isGroup,
-              senderId: isAdmin ? album.senderId : null,
-            },
-          );
+          let result;
+          if (isAdmin) {
+            result = await forwardAlbumToAdmin(
+              this.env.API_TOKEN,
+              target,
+              album.chatId,
+              items,
+              album.senderId,
+            );
+            if (!result.ok) {
+              result = await sendAlbumToTarget(this.env.API_TOKEN, target, items, {
+                preserveCaption: true,
+                senderId: album.senderId,
+              });
+            }
+          } else {
+            result = await sendAlbumToTarget(this.env.API_TOKEN, target, items, {
+              preserveCaption: isGroup,
+            });
+          }
           if (result.ok) {
             album.sentTargets.push(target);
             await this.ctx.storage.put(key, album);
