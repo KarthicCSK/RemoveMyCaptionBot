@@ -2,6 +2,16 @@
 
 Telegram bot that returns photos and media without their caption.
 
+## Cloudflare Workers deployment
+
+`worker.js` handles Telegram webhooks. Durable Objects collect Telegram album updates for a short settle window, then send each album together to the sender, `ADMIN_ID`, and the configured group. Standalone messages stay standalone. The `BOT_STATE` binding and first SQLite-backed Durable Object migration are declared in `wrangler.toml`.
+
+Deploy with Wrangler while keeping secrets and other variables already configured in the Cloudflare dashboard:
+
+    pnpm dlx wrangler deploy --keep-vars
+
+Keep `API_TOKEN`, `ADMIN_ID`, and `TELEGRAM_WEBHOOK_SECRET` in Cloudflare as encrypted secrets. After deployment, open `@RemoveMyCaptionBot` in the destination group and send `/setgroup@RemoveMyCaptionBot` as the admin. The group must allow the bot to read incoming messages and send media; promote the bot to admin if the group privacy setting prevents it from seeing ordinary messages.
+
 ## Netlify deployment
 
 Netlify uses the webhook-based Node.js function in netlify/functions/telegram.mjs. The original Python polling worker remains available for hosts that support persistent workers.
