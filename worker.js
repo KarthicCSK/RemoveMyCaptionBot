@@ -56,9 +56,30 @@ function sendMethod(kind) {
 }
 
 async function sendOne(token, target, media) {
+  return sendOneWithSender(token, target, media, null);
+}
+
+function userIdLabel(userId) {
+  return `User ID: ${userId}`;
+}
+
+async function sendOneWithSender(token, target, media, senderId) {
+  if (senderId && media.kind === "video_note") {
+    const labelResult = await callTelegram(token, "sendMessage", {
+      chat_id: target,
+      text: userIdLabel(senderId),
+    });
+    if (!labelResult.ok) {
+      console.error("Could not send sender ID", target, labelResult.status);
+    }
+  }
+
   return callTelegram(token, sendMethod(media.kind), {
     chat_id: target,
     [media.kind]: media.fileId,
+    ...(senderId && media.kind !== "video_note"
+      ? { caption: userIdLabel(senderId) }
+      : {}),
   });
 }
 
@@ -71,15 +92,26 @@ function canSendAsAlbum(items) {
   return kinds.size === 1 && (kinds.has("document") || kinds.has("audio"));
 }
 
-async function sendAlbumToTarget(token, target, items) {
+async function sendAlbumToTarget(token, target, items, senderId = null) {
   if (canSendAsAlbum(items)) {
     return callTelegram(token, "sendMediaGroup", {
       chat_id: target,
-      media: items.map((item) => ({ type: item.kind, media: item.fileId })),
+      media: items.map((item, index) => ({
+        type: item.kind,
+        media: item.fileId,
+        ...(senderId && index === 0 ? { caption: userIdLabel(senderId) } : {}),
+      })),
     });
   }
 
   let allOk = true;
+  if (senderId) {
+    const labelResult = await callTelegram(token, "sendMessage", {
+      chat_id: target,
+      text: userIdLabel(senderId),
+    });
+    allOk = labelResult.ok;
+  }
   for (const item of items) {
     const result = await sendOne(token, target, item);
     allOk = allOk && result.ok;
@@ -149,8 +181,14 @@ export class BotState extends DurableObject {
 
     const groupChatId = await this.ctx.storage.get("groupChatId");
     const targets = getTargets(message, this.env.ADMIN_ID, groupChatId);
+    const senderId = message.from?.id == null ? null : String(message.from.id);
     for (const target of targets) {
-      const result = await sendOne(this.env.API_TOKEN, target, media);
+      const result = await sendOneWithSender(
+        this.env.API_TOKEN,
+        target,
+        media,
+        target === String(this.env.ADMIN_ID) ? senderId : null,
+      );
       if (!result.ok) {
         console.error("Could not resend media", media.kind, target, result.status);
       }
@@ -168,6 +206,41 @@ export class BotState extends DurableObject {
       return;
     }
 
+    if (/^\/groupstatus(?:@\w+)?(?:\s|$)/i.test(text.trim())) {
+      if (String(message.from?.id) !== String(this.env.ADMIN_ID)) return;
+      const groupChatId = await this.ctx.storage.get("groupChatId");
+      await callTelegram(this.env.API_TOKEN, "sendMessage", {
+        chat_id: message.chat.id,
+        text: groupChatId
+          ? `Destination group is configured (chat ID ${groupChatId}). Use /testgroup@RemoveMyCaptionBot to check sending.`
+          : "No destination group is configured yet. Send /setgroup@RemoveMyCaptionBot from the destination group as the admin.",
+      });
+      return;
+    }
+
+    if (/^\/testgroup(?:@\w+)?(?:\s|$)/i.test(text.trim())) {
+      if (String(message.from?.id) !== String(this.env.ADMIN_ID)) return;
+      const groupChatId = await this.ctx.storage.get("groupChatId");
+      if (!groupChatId) {
+        await callTelegram(this.env.API_TOKEN, "sendMessage", {
+          chat_id: message.chat.id,
+          text: "No destination group is configured. Send /setgroup@RemoveMyCaptionBot in the group first.",
+        });
+        return;
+      }
+      const result = await callTelegram(this.env.API_TOKEN, "sendMessage", {
+        chat_id: groupChatId,
+        text: "✅ RemoveMyCaptionBot group delivery test. Group sending is working.",
+      });
+      await callTelegram(this.env.API_TOKEN, "sendMessage", {
+        chat_id: message.chat.id,
+        text: result.ok
+          ? "Group test succeeded. The bot can send messages to the configured group."
+          : `Group test failed (${result.status}): ${result.description || "Telegram returned no error details."} Check that the bot is still in the group and can send messages.`,
+      });
+      return;
+    }
+
     if (/^\/setgroup(?:@\w+)?(?:\s|$)/i.test(text.trim())) {
       if (String(message.from?.id) !== String(this.env.ADMIN_ID)) return;
       if (!["group", "supergroup"].includes(message.chat.type)) {
@@ -178,10 +251,16 @@ export class BotState extends DurableObject {
         return;
       }
       await this.ctx.storage.put("groupChatId", String(message.chat.id));
-      await callTelegram(this.env.API_TOKEN, "sendMessage", {
+      const result = await callTelegram(this.env.API_TOKEN, "sendMessage", {
         chat_id: message.chat.id,
         text: "This group is now configured as a copy destination.",
       });
+      if (!result.ok) {
+        await callTelegram(this.env.API_TOKEN, "sendMessage", {
+          chat_id: this.env.ADMIN_ID,
+          text: `The group ID was saved, but I could not post the confirmation in that group (${result.status}): ${result.description || "Telegram returned no error details."} Send /testgroup@RemoveMyCaptionBot here after fixing the group's bot permissions.`,
+        });
+      }
       return;
     }
 
@@ -206,6 +285,7 @@ export class BotState extends DurableObject {
       encodeURIComponent(groupId);
     const existing = (await this.ctx.storage.get(key)) || {
       chatId: String(message.chat.id),
+      senderId: message.from?.id == null ? null : String(message.from.id),
       targets: getTargets(
         message,
         this.env.ADMIN_ID,
@@ -252,7 +332,12 @@ export class BotState extends DurableObject {
         const items = album.items;
         for (const target of album.targets) {
           if (album.sentTargets.includes(target)) continue;
-          const result = await sendAlbumToTarget(this.env.API_TOKEN, target, items);
+          const result = await sendAlbumToTarget(
+            this.env.API_TOKEN,
+            target,
+            items,
+            target === String(this.env.ADMIN_ID) ? album.senderId : null,
+          );
           if (result.ok) {
             album.sentTargets.push(target);
             await this.ctx.storage.put(key, album);

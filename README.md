@@ -4,13 +4,15 @@ Telegram bot that returns photos and media without their caption.
 
 ## Cloudflare Workers deployment
 
-`worker.js` handles Telegram webhooks. Durable Objects collect Telegram album updates for a short settle window, then send each album together to the sender, `ADMIN_ID`, and the configured group. Standalone messages stay standalone. The `BOT_STATE` binding and first SQLite-backed Durable Object migration are declared in `wrangler.toml`.
+`worker.js` handles Telegram webhooks. Durable Objects collect Telegram album updates for a short settle window, then send each album together to the sender, `ADMIN_ID`, and the configured group. Admin copies include the sender's numeric Telegram user ID; the sender and group copies do not. Standalone messages stay standalone. The `BOT_STATE` binding and first SQLite-backed Durable Object migration are declared in `wrangler.toml`.
 
 Deploy with Wrangler while keeping secrets and other variables already configured in the Cloudflare dashboard:
 
     pnpm dlx wrangler deploy --keep-vars
 
 Keep `API_TOKEN`, `ADMIN_ID`, and `TELEGRAM_WEBHOOK_SECRET` in Cloudflare as encrypted secrets. After deployment, open `@RemoveMyCaptionBot` in the destination group and send `/setgroup@RemoveMyCaptionBot` as the admin. The group must allow the bot to read incoming messages and send media; promote the bot to admin if the group privacy setting prevents it from seeing ordinary messages.
+
+In the admin's private chat with the bot, `/groupstatus@RemoveMyCaptionBot` checks whether a destination group is saved. `/testgroup@RemoveMyCaptionBot` sends a test message to that group and reports Telegram's error if delivery fails.
 
 ## Netlify deployment
 
@@ -22,7 +24,7 @@ Set these environment variables in Netlify:
 - ADMIN_ID: numeric Telegram user or group ID; a username such as @username is not accepted.
 - TELEGRAM_WEBHOOK_SECRET: random 32+ character value using letters, numbers, underscore, or hyphen. Use the same value when setting the webhook.
 
-The bot forwards each photo, video, document, audio, or voice message to ADMIN_ID, then sends a copy back to the sender without its caption. The admin must open the bot and press Start once.
+The bot sends each photo, video, document, audio, or voice message to ADMIN_ID with the sender's numeric Telegram user ID, then sends a copy back to the sender without its caption. The admin must open the bot and press Start once.
 
 After deployment, register this URL with Telegram, replacing YOUR-SITE with the Netlify subdomain:
 
