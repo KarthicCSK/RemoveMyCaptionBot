@@ -1,10 +1,10 @@
 # RemoveMyCaptionBot
 
-Telegram bot that returns photos and media without their caption.
+Telegram bot that removes media captions only from the copy it returns to the sender.
 
 ## Cloudflare Workers deployment
 
-`worker.js` handles Telegram webhooks. Durable Objects collect Telegram album updates for a short settle window, then send each album together to the sender, `ADMIN_ID`, and the configured group. Admin copies include the sender's numeric Telegram user ID; the sender and group copies do not. Standalone messages stay standalone. The `BOT_STATE` binding and first SQLite-backed Durable Object migration are declared in `wrangler.toml`.
+`worker.js` handles Telegram webhooks. Durable Objects collect Telegram album updates for a short settle window, then send each album together to the sender, `ADMIN_ID`, and the configured group. The sender's copy has captions removed; admin and group copies keep the original captions. Admin copies also include the sender's numeric Telegram user ID. Standalone messages stay standalone. The `BOT_STATE` binding and first SQLite-backed Durable Object migration are declared in `wrangler.toml`.
 
 Deploy with Wrangler while keeping secrets and other variables already configured in the Cloudflare dashboard:
 
